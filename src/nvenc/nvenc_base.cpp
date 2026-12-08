@@ -676,6 +676,10 @@ namespace NVENC_NAMESPACE {
                      << frame_size_format % (client_config.bitrate / 8. / client_config.framerate) << " kB";
     log_created_encoder(init_params, enc_config, config, client_config, buffer_format);
 
+    active_enc_config = enc_config;
+    active_init_params = init_params;
+    active_init_params.encodeConfig = &active_enc_config;
+
     encoder_state = {};
     fail_guard.disable();
     return true;
@@ -710,6 +714,8 @@ namespace NVENC_NAMESPACE {
 
     encoder_state = {};
     encoder_params = {};
+    active_init_params = {};
+    active_enc_config = {};
   }
 
   ::nvenc::nvenc_encoded_frame nvenc_base::encode_frame(uint64_t frame_index, bool force_idr) {
@@ -830,6 +836,34 @@ namespace NVENC_NAMESPACE {
       }
     }
 
+    return true;
+  }
+
+  bool nvenc_base::set_bitrate(std::uint32_t bitrate_kbps) {
+    if (!encoder || !active_init_params.encodeConfig || bitrate_kbps == 0) {
+      return false;
+    }
+
+    auto &rc = active_enc_config.rcParams;
+    const auto old_rc = rc;
+    const std::uint64_t new_bitrate = std::uint64_t {bitrate_kbps} * 1000;
+    if (rc.vbvBufferSize && rc.averageBitRate) {
+      // Keep the VBV the same number of frames long, as configure_rate_control() sized it.
+      rc.vbvBufferSize = static_cast<std::uint32_t>(std::uint64_t {rc.vbvBufferSize} * new_bitrate / rc.averageBitRate);
+    }
+    rc.averageBitRate = static_cast<std::uint32_t>(new_bitrate);
+
+    NV_ENC_RECONFIGURE_PARAMS reconfigure_params = {.version = NV_ENC_RECONFIGURE_PARAMS_VER};
+    reconfigure_params.reInitEncodeParams = active_init_params;
+    reconfigure_params.resetEncoder = 0;
+    reconfigure_params.forceIDR = 0;
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+      BOOST_LOG(error) << "NvEnc: NvEncReconfigureEncoder() to " << bitrate_kbps << " Kbps failed: " << last_nvenc_error_string;
+      rc = old_rc;
+      return false;
+    }
+
+    BOOST_LOG(info) << "NvEnc: bitrate changed to " << bitrate_kbps << " Kbps";
     return true;
   }
 

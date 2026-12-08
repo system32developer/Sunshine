@@ -21,6 +21,7 @@
 #include "compat/moonlight.h"
 
 // local includes
+#include "adaptive_stream.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -318,7 +319,28 @@ namespace stream {
     AUDIO_FEC_HEADER fecHeader;  ///< Audio forward-error-correction header.
   };
 
+  /**
+   * @brief Per-frame FEC report a Moonlight client sends after a frame needed recovery or was lost.
+   * @note Fields are big-endian, as in moonlight-common-c's SS_FRAME_FEC_STATUS.
+   */
+  struct frame_fec_status_t {
+    std::uint32_t frameIndex;  ///< Frame the report is about.
+    std::uint16_t highestReceivedSequenceNumber;  ///< Highest RTP sequence number received.
+    std::uint16_t nextContiguousSequenceNumber;  ///< First RTP sequence number not yet received in order.
+    std::uint16_t missingPacketsBeforeHighestReceived;  ///< Gaps before the highest received packet.
+    std::uint16_t totalDataPackets;  ///< Data packets in the FEC block.
+    std::uint16_t totalParityPackets;  ///< Parity packets in the FEC block.
+    std::uint16_t receivedDataPackets;  ///< Data packets received.
+    std::uint16_t receivedParityPackets;  ///< Parity packets received.
+    std::uint8_t fecPercentage;  ///< FEC percentage of the block.
+    std::uint8_t multiFecBlockIndex;  ///< Index of this FEC block in the frame.
+    std::uint8_t multiFecBlockCount;  ///< FEC blocks in the frame.
+  };
+
 #pragma pack(pop)
+
+  constexpr std::uint16_t FRAME_FEC_STATUS_PTYPE = 0x5502;  ///< Client-to-host type of `frame_fec_status_t` (the host-to-client 0x5502 is Set RGB LED).
+  constexpr auto ADAPT_INTERVAL = 500ms;  ///< How often each session's bitrate and FEC are adapted.
 
   static_assert(sizeof(video_packet_raw_t) == sizeof(RTP_PACKET) + 4 + sizeof(NV_VIDEO_PACKET));
   static_assert(offsetof(video_packet_raw_t, packet) == sizeof(RTP_PACKET) + 4);
@@ -524,9 +546,20 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
+      safe::mail_raw_t::event_t<int> bitrate_events;  ///< Event carrying a new encoder bitrate in Kbps.
+
+      std::atomic<int> fec_percentage;  ///< FEC percentage used for the next frames, set by the control thread.
+      std::atomic<std::uint32_t> packets_sent;  ///< Video packets sent since the last adaptation step.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
     } video;  ///< Video worker thread state for the active stream.
+
+    struct {
+      std::optional<adaptive_stream::controller_t> controller;  ///< Bitrate and FEC controller for the stream.
+      std::uint32_t packets_lost = 0;  ///< Video packets the client reported missing since the last step.
+      std::uint32_t frames_lost = 0;  ///< Frames the client could not recover since the last step.
+      std::chrono::steady_clock::time_point next_step;  ///< Time of the next adaptation step.
+    } adapt;  ///< Network adaptation state, used only on the control thread.
 
     struct {
       crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for audio-packet encryption.
@@ -1185,6 +1218,36 @@ namespace stream {
   }
 
   /**
+   * @brief Feed the last interval's network measurements to the session's controller and apply its decision.
+   *
+   * @param session Session with a connected control peer.
+   * @param now Current time.
+   */
+  void adapt_to_network(session_t *session, std::chrono::steady_clock::time_point now) {
+    auto &adapt = session->adapt;
+    adaptive_stream::sample_t sample {
+      session->control.peer->roundTripTime,
+      session->video.packets_sent.exchange(0, std::memory_order_relaxed),
+      adapt.packets_lost,
+      adapt.frames_lost,
+    };
+    adapt.packets_lost = 0;
+    adapt.frames_lost = 0;
+    adapt.next_step = now + ADAPT_INTERVAL;
+
+    const auto decision = adapt.controller->update(sample, now);
+    const auto old_fec = session->video.fec_percentage.exchange(decision.fec_percentage, std::memory_order_relaxed);
+    if (decision.bitrate_changed) {
+      session->video.bitrate_events->raise(decision.encoder_bitrate_kbps);
+    }
+    if (decision.bitrate_changed || old_fec != decision.fec_percentage) {
+      BOOST_LOG(info) << "Network adapt: rtt "sv << sample.rtt_ms << "ms, lost "sv << sample.packets_lost << '/' << sample.packets_sent
+                      << " packets, "sv << sample.frames_lost << " frames -> bitrate "sv << decision.encoder_bitrate_kbps
+                      << " Kbps, FEC "sv << decision.fec_percentage << '%';
+    }
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1216,6 +1279,27 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+    });
+
+    server->map(FRAME_FEC_STATUS_PTYPE, [](session_t *session, const std::string_view &payload) {
+      if (payload.size() < sizeof(frame_fec_status_t)) {
+        return;
+      }
+      frame_fec_status_t status;
+      std::memcpy(&status, payload.data(), sizeof(status));
+
+      const auto total_data = util::endian::big(status.totalDataPackets);
+      const auto received = util::endian::big(status.receivedDataPackets) + util::endian::big(status.receivedParityPackets);
+      const bool frame_lost = received < total_data;
+      // Packets after the highest one received are not counted as missing, so a lost frame needs its own count.
+      std::uint32_t lost = util::endian::big(status.missingPacketsBeforeHighestReceived);
+      if (frame_lost) {
+        lost = std::max<std::uint32_t>(lost, total_data - received);
+      }
+
+      session->adapt.packets_lost += lost;
+      session->adapt.frames_lost += frame_lost ? 1 : 0;
+      BOOST_LOG(verbose) << "type [FRAME_FEC_STATUS] frame "sv << util::endian::big(status.frameIndex) << " lost "sv << lost << (frame_lost ? " (unrecoverable)"sv : ""sv);
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
@@ -1394,6 +1478,10 @@ namespace stream {
               auto hdr_info = hdr_queue->pop();
 
               send_hdr_mode(session, std::move(hdr_info));
+            }
+
+            if (session->control.peer && session->adapt.controller && now >= session->adapt.next_step) {
+              adapt_to_network(session, now);
             }
           }
 
@@ -1682,7 +1770,7 @@ namespace stream {
         frame_header.frame_processing_latency = 0;
       }
 
-      auto fecPercentage = config::stream.fec_percentage;
+      auto fecPercentage = session->video.fec_percentage.load(std::memory_order_relaxed);
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
@@ -1782,6 +1870,7 @@ namespace stream {
           // If video encryption is enabled, we allocate space for the encryption header before each shard
           auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
           frame_fec_latency_logger.second_point_now_and_log();
+          session->video.packets_sent.fetch_add(static_cast<std::uint32_t>(shards.size()), std::memory_order_relaxed);
 
           auto peer_address = session->video.peer.address();
           auto batch_info = platf::batched_send_info_t {
@@ -2410,6 +2499,10 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+      session->video.bitrate_events = mail->event<int>(mail::bitrate);
+      session->video.fec_percentage = config::stream.fec_percentage;
+      session->video.packets_sent = 0;
+      session->adapt.controller.emplace(config.monitor.bitrate, config::stream.fec_percentage);
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {

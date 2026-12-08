@@ -606,6 +606,17 @@ namespace video {
     }
 
     /**
+     * @brief Change the NVENC bitrate in place.
+     *
+     * @param bitrate_kbps New bitrate in Kbps.
+     */
+    void set_bitrate(int bitrate_kbps) override {
+      if (device && device->nvenc && bitrate_kbps > 0) {
+        device->nvenc->set_bitrate(static_cast<std::uint32_t>(bitrate_kbps));
+      }
+    }
+
+    /**
      * @brief Submit the next frame to NVENC and return the encoded payload.
      *
      * @param frame_index Monotonic frame index assigned by the video pipeline.
@@ -2748,6 +2759,7 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto bitrate_events = mail->event<int>(mail::bitrate);
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2772,6 +2784,12 @@ namespace video {
       if (idr_events->peek()) {
         requested_idr_frame = true;
         idr_events->pop();
+      }
+
+      if (bitrate_events->peek()) {
+        if (auto bitrate_kbps = bitrate_events->pop(0ms)) {
+          session->set_bitrate(*bitrate_kbps);
+        }
       }
 
       if (requested_idr_frame) {

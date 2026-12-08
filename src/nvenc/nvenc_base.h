@@ -92,6 +92,13 @@ namespace NVENC_NAMESPACE {
      */
     bool invalidate_ref_frames(uint64_t first_frame, uint64_t last_frame) override;
 
+    /**
+     * @brief Change the CBR target bitrate with `NvEncReconfigureEncoder()`, without an IDR frame.
+     * @param bitrate_kbps New bitrate in Kbps.
+     * @return `true` on success, `false` on error (the previous bitrate stays in effect).
+     */
+    bool set_bitrate(std::uint32_t bitrate_kbps) override;
+
   protected:
     /**
      * @brief Required. Used for loading NvEnc library and setting `nvenc` variable with `NvEncodeAPICreateInstance()`.
@@ -352,6 +359,9 @@ namespace NVENC_NAMESPACE {
       std::pair<uint64_t, uint64_t> last_rfi_range;
       logging::min_max_avg_periodic_logger<double> frame_size_logger = {debug, "NvEnc: encoded frame sizes in kB", ""};
     } encoder_state;
+
+    NV_ENC_INITIALIZE_PARAMS active_init_params = {};  ///< Parameters the encoder was created with, reused by `set_bitrate()`.
+    NV_ENC_CONFIG active_enc_config = {};  ///< Encoder configuration referenced by `active_init_params`.
   };
 
 }  // namespace NVENC_NAMESPACE
