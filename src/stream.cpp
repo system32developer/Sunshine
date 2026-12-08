@@ -337,9 +337,21 @@ namespace stream {
     std::uint8_t multiFecBlockCount;  ///< FEC blocks in the frame.
   };
 
+  /**
+   * @brief Remote Control extension: the bitrate, FEC and framerate the host is currently using.
+   * @note Fields are little-endian. Clients that do not know the type ignore it.
+   */
+  struct control_stream_stats_t {
+    control_header_v2 header;  ///< Control message header preceding this payload.
+    std::uint32_t bitrateKbps;  ///< Video encoder bitrate in Kbps.
+    std::uint8_t fecPercentage;  ///< FEC percentage.
+    std::uint16_t framerate;  ///< Frames per second being encoded.
+  };
+
 #pragma pack(pop)
 
   constexpr std::uint16_t FRAME_FEC_STATUS_PTYPE = 0x5502;  ///< Client-to-host type of `frame_fec_status_t` (the host-to-client 0x5502 is Set RGB LED).
+  constexpr std::uint16_t STREAM_STATS_PTYPE = 0x55F0;  ///< Host-to-client type of `control_stream_stats_t` (Remote Control extension).
   constexpr auto ADAPT_INTERVAL = 500ms;  ///< How often each session's bitrate and FEC are adapted.
 
   static_assert(sizeof(video_packet_raw_t) == sizeof(RTP_PACKET) + 4 + sizeof(NV_VIDEO_PACKET));
@@ -546,7 +558,7 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
-      safe::mail_raw_t::event_t<int> bitrate_events;  ///< Event carrying a new encoder bitrate in Kbps.
+      safe::mail_raw_t::event_t<video::rate_t> rate_events;  ///< Event carrying a new encoder bitrate and framerate.
 
       std::atomic<int> fec_percentage;  ///< FEC percentage used for the next frames, set by the control thread.
       std::atomic<std::uint32_t> packets_sent;  ///< Video packets sent since the last adaptation step.
@@ -559,6 +571,7 @@ namespace stream {
       std::uint32_t packets_lost = 0;  ///< Video packets the client reported missing since the last step.
       std::uint32_t frames_lost = 0;  ///< Frames the client could not recover since the last step.
       std::chrono::steady_clock::time_point next_step;  ///< Time of the next adaptation step.
+      bool stats_sent = false;  ///< True once the client has received the current settings.
     } adapt;  ///< Network adaptation state, used only on the control thread.
 
     struct {
@@ -1218,6 +1231,28 @@ namespace stream {
   }
 
   /**
+   * @brief Tell the client which bitrate, FEC and framerate the host is using now.
+   *
+   * @param session Session with a connected control peer.
+   * @param decision Settings in effect.
+   * @return 0 when the control message is queued; nonzero on failure.
+   */
+  int send_stream_stats(session_t *session, const adaptive_stream::decision_t &decision) {
+    control_stream_stats_t plaintext {};
+    plaintext.header.type = STREAM_STATS_PTYPE;
+    plaintext.header.payloadLength = sizeof(control_stream_stats_t) - sizeof(control_header_v2);
+    plaintext.bitrateKbps = util::endian::little<std::uint32_t>(decision.encoder_bitrate_kbps);
+    plaintext.fecPercentage = static_cast<std::uint8_t>(decision.fec_percentage);
+    plaintext.framerate = util::endian::little<std::uint16_t>(decision.framerate);
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+
+    auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    return session->broadcast_ref->control_server.send(payload, session->control.peer);
+  }
+
+  /**
    * @brief Feed the last interval's network measurements to the session's controller and apply its decision.
    *
    * @param session Session with a connected control peer.
@@ -1237,13 +1272,14 @@ namespace stream {
 
     const auto decision = adapt.controller->update(sample, now);
     const auto old_fec = session->video.fec_percentage.exchange(decision.fec_percentage, std::memory_order_relaxed);
-    if (decision.bitrate_changed) {
-      session->video.bitrate_events->raise(decision.encoder_bitrate_kbps);
+    if (decision.rate_changed) {
+      session->video.rate_events->raise(video::rate_t {decision.encoder_bitrate_kbps, decision.framerate});
     }
-    if (decision.bitrate_changed || old_fec != decision.fec_percentage) {
+    if (decision.rate_changed || old_fec != decision.fec_percentage || !adapt.stats_sent) {
       BOOST_LOG(info) << "Network adapt: rtt "sv << sample.rtt_ms << "ms, lost "sv << sample.packets_lost << '/' << sample.packets_sent
                       << " packets, "sv << sample.frames_lost << " frames -> bitrate "sv << decision.encoder_bitrate_kbps
-                      << " Kbps, FEC "sv << decision.fec_percentage << '%';
+                      << " Kbps, FEC "sv << decision.fec_percentage << "%, "sv << decision.framerate << " fps"sv;
+      adapt.stats_sent = send_stream_stats(session, decision) == 0;
     }
   }
 
@@ -2499,10 +2535,10 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
-      session->video.bitrate_events = mail->event<int>(mail::bitrate);
+      session->video.rate_events = mail->event<video::rate_t>(mail::rate);
       session->video.fec_percentage = config::stream.fec_percentage;
       session->video.packets_sent = 0;
-      session->adapt.controller.emplace(config.monitor.bitrate, config::stream.fec_percentage);
+      session->adapt.controller.emplace(config.monitor.bitrate, config::stream.fec_percentage, config.monitor.framerate);
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {

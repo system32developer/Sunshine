@@ -2759,7 +2759,9 @@ namespace video {
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
-    auto bitrate_events = mail->event<int>(mail::bitrate);
+    auto rate_events = mail->event<rate_t>(mail::rate);
+    std::chrono::nanoseconds min_frame_interval {0};  // nonzero while network adaptation lowers the framerate
+    auto next_frame_due = std::chrono::steady_clock::now();
 
     {
       // Load a dummy image into the AVFrame to ensure we have something to encode
@@ -2786,9 +2788,12 @@ namespace video {
         idr_events->pop();
       }
 
-      if (bitrate_events->peek()) {
-        if (auto bitrate_kbps = bitrate_events->pop(0ms)) {
-          session->set_bitrate(*bitrate_kbps);
+      if (rate_events->peek()) {
+        if (auto rate = rate_events->pop(0ms)) {
+          const int framerate = std::clamp(rate->framerate, 1, config.framerate);
+          min_frame_interval = framerate < config.framerate ? std::chrono::nanoseconds {1s} / framerate : 0ns;
+          // NVENC budgets each frame as bitrate / negotiated framerate, so fewer frames need a proportionally higher setting.
+          session->set_bitrate(rate->bitrate_kbps * config.framerate / framerate);
         }
       }
 
@@ -2810,6 +2815,21 @@ namespace video {
           break;
         }
       }
+
+      // While the framerate is lowered, keep converting newer captures until the next frame is due,
+      // so the newest screen content is the one encoded.
+      if (frame_timestamp && !requested_idr_frame) {
+        for (auto now = std::chrono::steady_clock::now(); now < next_frame_due && images->running(); now = std::chrono::steady_clock::now()) {
+          if (auto img = images->pop(next_frame_due - now)) {
+            frame_timestamp = img->frame_timestamp;
+            if (session->convert(*img)) {
+              BOOST_LOG(error) << "Could not convert image"sv;
+              return;
+            }
+          }
+        }
+      }
+      next_frame_due = std::chrono::steady_clock::now() + min_frame_interval;
 
       // Break out of the encoding loop if any of the following are true:
       // a) The stream is ending

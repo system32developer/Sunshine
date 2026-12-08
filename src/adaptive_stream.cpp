@@ -28,9 +28,12 @@ namespace adaptive_stream {
     constexpr auto RTT_WINDOW = 10s;  ///< Length of each RTT baseline window.
     constexpr auto DECREASE_INTERVAL = 1s;  ///< Minimum time between budget decreases.
     constexpr auto INCREASE_INTERVAL = 3s;  ///< Minimum stable time before each budget increase.
+    constexpr double REDUCE_FRAMERATE_BELOW = 0.4;  ///< Budget share of the maximum that halves the framerate.
+    constexpr double RESTORE_FRAMERATE_ABOVE = 0.6;  ///< Budget share of the maximum that restores the framerate.
+    constexpr int MIN_REDUCED_FRAMERATE = 30;  ///< Streams at or below 2x this framerate are halved no lower than it.
   }  // namespace
 
-  controller_t::controller_t(int encoder_bitrate_kbps, int base_fec_percentage):
+  controller_t::controller_t(int encoder_bitrate_kbps, int base_fec_percentage, int framerate):
       max_encoder_kbps(encoder_bitrate_kbps),
       base_fec(std::max(base_fec_percentage, 0)),
       adapt_fec(base_fec <= 80),  // Matches rtsp.cpp, which only budgets for FEC up to 80%.
@@ -38,7 +41,10 @@ namespace adaptive_stream {
       min_budget_kbps(std::min(max_budget_kbps, std::max(MIN_BUDGET_KBPS, max_budget_kbps / 10))),
       budget_kbps(max_budget_kbps),
       fec(base_fec),
-      last_sent_kbps(encoder_bitrate_kbps) {
+      last_sent_kbps(encoder_bitrate_kbps),
+      max_framerate(framerate),
+      reduced_framerate(std::min(framerate, std::max(MIN_REDUCED_FRAMERATE, framerate / 2))),
+      framerate(framerate) {
   }
 
   int controller_t::fec_percentage() const {
@@ -92,12 +98,20 @@ namespace adaptive_stream {
       last_change = now;
     }
 
+    const int old_framerate = framerate;
+    if (budget_kbps <= max_budget_kbps * REDUCE_FRAMERATE_BELOW) {
+      framerate = reduced_framerate;
+    } else if (budget_kbps >= max_budget_kbps * RESTORE_FRAMERATE_ABOVE) {
+      framerate = max_framerate;
+    }
+
     const int bitrate = encoder_bitrate();
-    const bool changed = std::abs(bitrate - last_sent_kbps) * 100 >= last_sent_kbps * MIN_REPORTED_CHANGE_PERCENT ||
+    const bool changed = framerate != old_framerate ||
+                         std::abs(bitrate - last_sent_kbps) * 100 >= last_sent_kbps * MIN_REPORTED_CHANGE_PERCENT ||
                          (bitrate == max_encoder_kbps && last_sent_kbps != max_encoder_kbps);
     if (changed) {
       last_sent_kbps = bitrate;
     }
-    return {fec, bitrate, changed};
+    return {fec, bitrate, framerate, changed};
   }
 }  // namespace adaptive_stream

@@ -25,7 +25,8 @@ namespace adaptive_stream {
   struct decision_t {
     int fec_percentage;  ///< FEC percentage for the next frames.
     int encoder_bitrate_kbps;  ///< Video encoder bitrate in Kbps.
-    bool bitrate_changed;  ///< True when the encoder must be told about a new bitrate.
+    int framerate;  ///< Frames per second to encode.
+    bool rate_changed;  ///< True when the encoder must be told about a new bitrate or framerate.
   };
 
   /**
@@ -34,7 +35,8 @@ namespace adaptive_stream {
    * Lowers the traffic budget when the round-trip time rises above its baseline (queues are
    * filling) or when the client reports heavy loss, and raises it slowly while the network is
    * stable. FEC rises with packet loss and falls back to the configured value when loss stops.
-   * The encoder bitrate is the share of the budget left after FEC.
+   * The encoder bitrate is the share of the budget left after FEC. When the budget falls low,
+   * the framerate is halved so each frame gets twice the bits and stays sharp.
    */
   class controller_t {
   public:
@@ -43,15 +45,16 @@ namespace adaptive_stream {
      *
      * @param encoder_bitrate_kbps Encoder bitrate negotiated at stream start.
      * @param base_fec_percentage Configured FEC percentage.
+     * @param framerate Framerate negotiated at stream start.
      */
-    controller_t(int encoder_bitrate_kbps, int base_fec_percentage);
+    controller_t(int encoder_bitrate_kbps, int base_fec_percentage, int framerate);
 
     /**
      * @brief Process one interval of measurements.
      *
      * @param sample Measurements for the interval that just ended.
      * @param now Current time.
-     * @return The FEC percentage and encoder bitrate to use from now on.
+     * @return The FEC percentage, encoder bitrate and framerate to use from now on.
      */
     decision_t update(const sample_t &sample, std::chrono::steady_clock::time_point now);
 
@@ -78,6 +81,9 @@ namespace adaptive_stream {
     double budget_kbps;  ///< Current total traffic budget.
     int fec;  ///< Current FEC percentage.
     int last_sent_kbps;  ///< Encoder bitrate last reported as changed.
+    int max_framerate;  ///< Negotiated framerate.
+    int reduced_framerate;  ///< Framerate used while the budget is low.
+    int framerate;  ///< Current framerate.
 
     std::uint32_t rtt_min_current = 0;  ///< Lowest RTT seen in the current baseline window.
     std::uint32_t rtt_min_previous = 0;  ///< Lowest RTT seen in the previous baseline window.

@@ -521,6 +521,14 @@ namespace video {
   };
 
   /**
+   * @brief Bitrate and framerate chosen by network adaptation during a stream.
+   */
+  struct rate_t {
+    int bitrate_kbps;  ///< Video bitrate in Kbps.
+    int framerate;  ///< Frames per second to encode, at most the negotiated framerate.
+  };
+
+  /**
    * @brief Encoder session state shared by capture and encoding threads.
    */
   struct encode_session_t {
