@@ -18,16 +18,17 @@ namespace adaptive_stream {
     constexpr int FEC_PER_LOSS_PERCENT = 3;  ///< FEC points added per percent of packet loss.
     constexpr int FEC_STEP_ON_FRAME_LOSS = 10;  ///< FEC points added when a frame was unrecoverable.
     constexpr int FEC_DECAY_STEP = 2;  ///< FEC points removed per interval once loss stops.
-    constexpr int CONGESTION_LOSS_PERCENT = 5;  ///< Packet loss treated as congestion.
-    constexpr std::uint32_t CONGESTION_FRAMES_LOST = 2;  ///< Lost frames per interval treated as congestion.
-    constexpr std::uint32_t MIN_RTT_MARGIN_MS = 20;  ///< Smallest RTT rise over baseline treated as queueing.
+    // Measured on mobile data: loss stayed at 0.4-1% whatever the bitrate, so moderate loss is left to FEC.
+    constexpr int CONGESTION_LOSS_PERCENT = 15;  ///< Packet loss treated as congestion on its own.
+    constexpr std::uint32_t MIN_RTT_MARGIN_MS = 40;  ///< Smallest RTT rise over baseline treated as queueing.
+    constexpr int RTT_HIGH_STEPS = 2;  ///< Consecutive high-RTT intervals needed, so one jitter spike is ignored.
     constexpr double DECREASE_FACTOR = 0.8;  ///< Budget multiplier on congestion.
-    constexpr double INCREASE_FACTOR = 1.08;  ///< Budget multiplier while stable.
+    constexpr double INCREASE_FACTOR = 1.1;  ///< Budget multiplier while stable.
     constexpr double MIN_BUDGET_KBPS = 2000;  ///< Budget floor, unless the negotiated bitrate is lower.
     constexpr int MIN_REPORTED_CHANGE_PERCENT = 3;  ///< Smaller bitrate changes are not sent to the encoder.
     constexpr auto RTT_WINDOW = 10s;  ///< Length of each RTT baseline window.
     constexpr auto DECREASE_INTERVAL = 1s;  ///< Minimum time between budget decreases.
-    constexpr auto INCREASE_INTERVAL = 3s;  ///< Minimum stable time before each budget increase.
+    constexpr auto INCREASE_INTERVAL = 2s;  ///< Minimum stable time before each budget increase.
     constexpr double REDUCE_FRAMERATE_BELOW = 0.4;  ///< Budget share of the maximum that halves the framerate.
     constexpr double RESTORE_FRAMERATE_ABOVE = 0.6;  ///< Budget share of the maximum that restores the framerate.
     constexpr int MIN_REDUCED_FRAMERATE = 30;  ///< Streams at or below 2x this framerate are halved no lower than it.
@@ -70,7 +71,8 @@ namespace adaptive_stream {
     }
     const auto base_rtt = rtt_min_previous ? std::min(rtt_min_current, rtt_min_previous) : rtt_min_current;
     const auto margin = std::max(MIN_RTT_MARGIN_MS, base_rtt / 2);
-    const bool rtt_high = sample.rtt_ms && base_rtt && sample.rtt_ms > base_rtt + margin;
+    rtt_high_steps = sample.rtt_ms && base_rtt && sample.rtt_ms > base_rtt + margin ? rtt_high_steps + 1 : 0;
+    const bool rtt_high = rtt_high_steps >= RTT_HIGH_STEPS;
     const bool rtt_calm = !sample.rtt_ms || sample.rtt_ms <= base_rtt + margin / 2;
 
     const int loss_percent = sample.packets_sent ?
@@ -86,7 +88,7 @@ namespace adaptive_stream {
       fec = target > fec ? target : std::max(target, fec - FEC_DECAY_STEP);
     }
 
-    const bool congested = rtt_high || loss_percent >= CONGESTION_LOSS_PERCENT || sample.frames_lost >= CONGESTION_FRAMES_LOST;
+    const bool congested = rtt_high || loss_percent >= CONGESTION_LOSS_PERCENT;
     if (congested) {
       if (now - last_decrease >= DECREASE_INTERVAL) {
         budget_kbps = std::max(min_budget_kbps, budget_kbps * DECREASE_FACTOR);

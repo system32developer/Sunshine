@@ -32,8 +32,8 @@ namespace adaptive_stream {
   /**
    * @brief Keeps the total video traffic (encoded data plus FEC) under the network's capacity.
    *
-   * Lowers the traffic budget when the round-trip time rises above its baseline (queues are
-   * filling) or when the client reports heavy loss, and raises it slowly while the network is
+   * Lowers the traffic budget when the round-trip time stays above its baseline (queues are
+   * filling) or when the client reports very heavy loss, and raises it slowly while the network is
    * stable. FEC rises with packet loss and falls back to the configured value when loss stops.
    * The encoder bitrate is the share of the budget left after FEC. When the budget falls low,
    * the framerate is halved so each frame gets twice the bits and stays sharp.
@@ -85,6 +85,7 @@ namespace adaptive_stream {
     int reduced_framerate;  ///< Framerate used while the budget is low.
     int framerate;  ///< Current framerate.
 
+    int rtt_high_steps = 0;  ///< Consecutive intervals with RTT above the baseline margin.
     std::uint32_t rtt_min_current = 0;  ///< Lowest RTT seen in the current baseline window.
     std::uint32_t rtt_min_previous = 0;  ///< Lowest RTT seen in the previous baseline window.
     std::chrono::steady_clock::time_point rtt_window_start {};  ///< Start of the current baseline window.
