@@ -784,11 +784,6 @@
           this.platform = r.platform;
           this.version = new SunshineVersion(null, r.version);
         });
-
-      fetch("https://api.github.com/repos/SunshineStream/Sunshine/releases/latest")
-        .then((r) => r.json())
-        .then((r) => this.githubVersion = new SunshineVersion(r, null))
-        .catch((e) => console.error(e));
     },
     methods: {
       newApp() {
